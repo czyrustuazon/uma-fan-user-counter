@@ -11,8 +11,10 @@ from datetime import date, datetime, timedelta, timezone
 API_URL = "https://uma.moe/api/v4/circles?circle_id={}"
 JST = timezone(timedelta(hours=9))
 # Quota weeks are the same in every month: 1-8, 9-15, 16-23, 24-1st of next month.
-WEEK_QUOTAS = (21_000_000, 21_000_000, 21_000_000, 21_000_000)
-MONTHLY_QUOTA = 84_000_000  # = sum(WEEK_QUOTAS)
+WEEKS_PER_MONTH = 4
+# Default monthly minimum; each month can override it (saved in config "month_quotas").
+# The monthly minimum is split evenly across the quota weeks (84M -> 21M per week).
+MONTHLY_QUOTA = 84_000_000
 
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "UmaFanCounter")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
@@ -54,6 +56,34 @@ def load_config():
     if env.get("UMA_CIRCLE_ID") and not cfg.get("circle_id"):
         cfg["circle_id"] = env["UMA_CIRCLE_ID"]
     return cfg
+
+
+def month_key(year, month):
+    return f"{year}-{month:02d}"
+
+
+def month_quota(cfg, year, month):
+    """The minimum for one month: the saved override, else MONTHLY_QUOTA."""
+    try:
+        return int(cfg.get("month_quotas", {})[month_key(year, month)])
+    except (KeyError, TypeError, ValueError):
+        return MONTHLY_QUOTA
+
+
+def set_month_quota(cfg, year, month, quota):
+    """Store a month's minimum in cfg (None resets it to the default) and save."""
+    quotas = cfg.setdefault("month_quotas", {})
+    if quota is None or quota == MONTHLY_QUOTA:
+        quotas.pop(month_key(year, month), None)
+    else:
+        quotas[month_key(year, month)] = int(quota)
+    save_config(cfg)
+
+
+def week_quotas(monthly_quota):
+    """Split a monthly minimum evenly over the quota weeks (remainder goes to the last week)."""
+    base = monthly_quota // WEEKS_PER_MONTH
+    return [base] * (WEEKS_PER_MONTH - 1) + [monthly_quota - base * (WEEKS_PER_MONTH - 1)]
 
 
 def save_config(cfg):
@@ -194,7 +224,7 @@ def months_available(db):
     return [(int(r[0][:4]), int(r[0][5:7])) for r in rows]
 
 
-def week_ranges(year, month):
+def week_ranges(year, month, monthly_quota=MONTHLY_QUOTA):
     """The four quota weeks of a month: 1-8, 9-15, 16-23, 24-(1st of next month).
 
     Returns [(week_no, first_counted_day, last_day, baseline_day, quota)] as dates. Gains are
@@ -205,7 +235,8 @@ def week_ranges(year, month):
     nxt = date(year + (month == 12), month % 12 + 1, 1)
     ends = [date(year, month, 8), date(year, month, 15), date(year, month, 23), nxt]
     bases = [date(year, month, 1)] + ends[:-1]
-    return [(k + 1, bases[k] + timedelta(days=1), ends[k], bases[k], WEEK_QUOTAS[k]) for k in range(4)]
+    quotas = week_quotas(monthly_quota)
+    return [(k + 1, bases[k] + timedelta(days=1), ends[k], bases[k], quotas[k]) for k in range(4)]
 
 
 def week_label(first, last):
@@ -215,14 +246,14 @@ def week_label(first, last):
     return f"{first.day} {first:%b} – {last.day} {last:%b}"
 
 
-def weeks_for(db, viewer_id, year, month):
+def weeks_for(db, viewer_id, year, month, monthly_quota=MONTHLY_QUOTA):
     """Per-week gains for one month. Returns {'weeks': [...], 'month': gain or None}.
 
     Each week: {'num', 'first', 'last', 'gain', 'days', 'expected', 'complete', 'quota'}.
     gain is None when there is no data for the week; complete=False means the data
     covers fewer days than the week (history started mid-week, or week still in progress).
     """
-    ranges = week_ranges(year, month)
+    ranges = week_ranges(year, month, monthly_quota)
     lo, hi = ranges[0][3], ranges[-1][2]
     rows = db.execute("SELECT day, fans FROM fans WHERE viewer_id=? AND day BETWEEN ? AND ?",
                       (viewer_id, lo.isoformat(), hi.isoformat())).fetchall()

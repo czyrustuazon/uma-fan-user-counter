@@ -1,16 +1,22 @@
 """Uma Musume Global circle fan counter - Tkinter GUI."""
 import threading
+from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, messagebox
 
 import core
 
-MAX_WEEKS = len(core.WEEK_QUOTAS)
+MAX_WEEKS = core.WEEKS_PER_MONTH
 WEEK_COLS = tuple(f"w{k}" for k in range(1, MAX_WEEKS + 1))
 
 
 def fmt(n):
     return "-" if n is None else f"{n:,}"
+
+
+def millions(n):
+    """84000000 -> '84', 87500000 -> '87.5'."""
+    return f"{n / 10**6:g}"
 
 
 class App(tk.Tk):
@@ -49,10 +55,24 @@ class App(tk.Tk):
         card.pack(fill="x", padx=10, pady=(0, 8))
         CL = lambda w: w.pack(side="left", **pad)
         CL(ttk.Label(card, text="Month:", style="Card.TLabel"))
-        self.month_sel = tk.StringVar()
+        now = datetime.now(core.JST)
+        self.month_sel = tk.StringVar(value=core.month_key(now.year, now.month))
         self.month_box = ttk.Combobox(card, textvariable=self.month_sel, width=9, state="readonly")
-        self.month_box.bind("<<ComboboxSelected>>", lambda e: self._render())
+        self.month_box.bind("<<ComboboxSelected>>", lambda e: self._month_changed())
         self.month_box.pack(side="left", padx=(5, 18))
+        try:  # offer months already saved locally, before the first fetch
+            db = core.connect()
+            self.month_box["values"] = [core.month_key(y, m) for y, m in core.months_available(db)]
+            db.close()
+        except Exception:
+            pass
+        CL(ttk.Label(card, text="Month min (M):", style="Card.TLabel"))
+        self.quota_var = tk.StringVar()
+        quota_entry = ttk.Entry(card, textvariable=self.quota_var, width=7, justify="right")
+        quota_entry.pack(side="left", padx=5)
+        quota_entry.bind("<Return>", lambda e: (self._save_quota(), "break")[1])
+        CL(ttk.Button(card, text="Set", command=self._save_quota))
+        ttk.Button(card, text="Default", command=self._reset_quota).pack(side="left", padx=(5, 18))
         CL(ttk.Label(card, text="Quota week:", style="Card.TLabel"))
         self.week_sel = tk.StringVar(value="Current")
         week_box = ttk.Combobox(card, textvariable=self.week_sel, width=9, state="readonly",
@@ -77,7 +97,7 @@ class App(tk.Tk):
 
         cols = ("name", "total", "daily", "last7") + WEEK_COLS + ("monthly", "quota")
         heads = ("Member", "Lifetime fans", "Day", "Last 7d") + tuple(f"Wk {k}" for k in range(1, MAX_WEEKS + 1)) \
-            + (f"Month ({core.MONTHLY_QUOTA // 10**6}M)", "Quota")
+            + ("Month", "Quota")
         style.configure("Treeview", rowheight=28, foreground="#2b2b2b")
         style.configure("Treeview.Heading", background="#d5dae3", foreground="#1f2430",
                         font=("Segoe UI", 9, "bold"), padding=(6, 6), relief="flat")
@@ -110,13 +130,16 @@ class App(tk.Tk):
         self.tree.pack(side="left", fill="both", expand=True)
 
         self.bind("<Return>", lambda e: self.fetch())
+        self._month_changed()
 
     def fetch(self):
         cid = self.circle.get().strip()
         if not cid.isdigit():
             messagebox.showerror("Circle ID", "Circle ID must be numbers only.")
             return
-        core.save_config({"circle_id": cid, "api_key": self.key.get().strip()})
+        self.cfg["circle_id"] = cid
+        self.cfg["api_key"] = self.key.get().strip()
+        core.save_config(self.cfg)  # keeps saved month minimums
         self.btn.state(["disabled"])
         self.status.set("Fetching...")
         threading.Thread(target=self._work, args=(cid, self.key.get().strip()), daemon=True).start()
@@ -148,7 +171,7 @@ class App(tk.Tk):
         cur = f"{current[0]}-{current[1]:02d}"
         if self.month_sel.get() not in labels:
             self.month_sel.set(cur)
-        self._render()
+        self._month_changed()
 
     def _selected_month(self):
         try:
@@ -156,6 +179,47 @@ class App(tk.Tk):
             return int(y), int(m)
         except ValueError:
             return None
+
+    def _month_quota(self, ym):
+        return core.month_quota(self.cfg, *ym)
+
+    def _month_changed(self):
+        """Show the selected month's minimum in the edit box, update headings, redraw."""
+        ym = self._selected_month()
+        if not ym:
+            return
+        quota = self._month_quota(ym)
+        self.quota_var.set(millions(quota))
+        self.tree.heading("monthly", text=f"Month ({millions(quota)}M)")
+        # Week headings show the days each week counts, with its quota.
+        for col, (num, first, last, _, wq) in zip(WEEK_COLS, core.week_ranges(*ym, quota)):
+            if num == 1:  # shown as 1 - 8 although day 1 is only the baseline
+                first = first.replace(day=1)
+            self.tree.heading(col, text=f"{core.week_label(first, last)} ({millions(wq)}M)")
+        self._render()
+
+    def _save_quota(self):
+        ym = self._selected_month()
+        if not ym:
+            return
+        try:
+            value = float(self.quota_var.get().replace(",", "").strip())
+            if value <= 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Month minimum", "Enter the monthly minimum in millions, e.g. 84 or 87.5.")
+            return
+        core.set_month_quota(self.cfg, *ym, round(value * 10**6))
+        self.status.set(f"Minimum for {core.month_key(*ym)} set to {millions(self._month_quota(ym))}M.")
+        self._month_changed()
+
+    def _reset_quota(self):
+        ym = self._selected_month()
+        if not ym:
+            return
+        core.set_month_quota(self.cfg, *ym, None)
+        self.status.set(f"Minimum for {core.month_key(*ym)} reset to {millions(core.MONTHLY_QUOTA)}M.")
+        self._month_changed()
 
     def _focus_week(self, weeks):
         """The week the quota column judges: a chosen week, or the latest week with data."""
@@ -174,15 +238,10 @@ class App(tk.Tk):
             return
         q = self.query.get().strip().lower()
         year, month = ym
-
-        # Week headings show the days each week counts, with its quota.
-        for col, (num, first, last, _, quota) in zip(WEEK_COLS, core.week_ranges(year, month)):
-            if num == 1:  # shown as 1 - 8 although day 1 is only the baseline
-                first = first.replace(day=1)
-            self.tree.heading(col, text=f"{core.week_label(first, last)} ({quota // 10**6}M)")
+        mquota = self._month_quota(ym)
 
         db = core.connect()
-        data = {r["viewer_id"]: core.weeks_for(db, r["viewer_id"], year, month) for r in rows}
+        data = {r["viewer_id"]: core.weeks_for(db, r["viewer_id"], year, month, mquota) for r in rows}
         db.close()
 
         def judge(r):
@@ -220,7 +279,7 @@ class App(tk.Tk):
                     tags.append("partial")
             self.tree.insert("", "end", tags=tags, values=(
                 r["name"], fmt(r["total"]), fmt(r["daily"]), fmt(r["weekly"]), *cells,
-                fmt(d["month"]) + (" ✔" if d["month"] and d["month"] >= core.MONTHLY_QUOTA else ""),
+                fmt(d["month"]) + (" ✔" if d["month"] and d["month"] >= mquota else ""),
                 label))
 
         if q:
